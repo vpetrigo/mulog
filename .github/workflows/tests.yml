@@ -18,7 +18,6 @@ jobs:
       fail-fast: false
       matrix:
         tag: [12, 13, 14, 15, 16]
-        config: [default-deferred, default-realtime]
     steps:
       - name: Install dependencies
         run: apt-get update && apt-get install --no-install-recommends -y ccache unzip curl git python3-venv
@@ -58,31 +57,56 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: ccache-v2-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ matrix.tag }}-${{ matrix.config }}-${{ steps.ccache-config.outputs.compiler_id }}-${{ github.sha }}
+          key: ccache-v3-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ matrix.tag }}-${{ steps.ccache-config.outputs.compiler_id }}-${{ github.sha }}
           restore-keys: |
-            ccache-v2-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ matrix.tag }}-${{ matrix.config }}-${{ steps.ccache-config.outputs.compiler_id }}-
+            ccache-v3-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ matrix.tag }}-${{ steps.ccache-config.outputs.compiler_id }}-
       - &reset-ccache-stats
         name: Reset ccache stats
+        id: ccache-ready
         run: ccache --zero-stats
-      - name: Configure
-        run: cmake --preset ${{ matrix.config }}
-      - name: Build
-        run: cmake --build --preset ${{ matrix.config }}
-      - name: Test
-        run: ctest --preset ${{ matrix.config }}
-      - name: Generate coverage
-        run: cmake --build --preset ${{ matrix.config }} --target coverage
-      - name: Verify coverage report
-        run: test -s "cmake-build-${{ matrix.config }}/coverage.info"
-      - &show-ccache-stats
-        name: Show ccache stats
-        run: ccache --show-stats
-      - name: Upload results to Codecov
+      - &cover-deferred
+        name: Build, test and cover (deferred)
+        id: cover-deferred
+        env:
+          PRESET: default-deferred
+        run: &run-coverage |
+          set -- --preset "$PRESET"
+          if [ -n "${LLVM_COV_VERSION:-}" ]; then
+            llvm_cov=$(command -v "llvm-cov-$LLVM_COV_VERSION")
+            set -- "$@" "-DLLVM_COV=$llvm_cov"
+          fi
+          cmake "$@"
+          cmake --build --preset "$PRESET"
+          ctest --preset "$PRESET"
+          cmake --build --preset "$PRESET" --target coverage
+          test -s "cmake-build-$PRESET/coverage.info"
+      - &upload-deferred
+        name: Upload coverage (deferred)
+        if: ${{ !cancelled() && steps.cover-deferred.outcome == 'success' }}
         uses: codecov/codecov-action@v4
         with:
-          files: cmake-build-${{ matrix.config }}/coverage.info
+          files: cmake-build-default-deferred/coverage.info
           disable_search: true
           token: ${{ secrets.CODECOV_TOKEN }}
+      - &cover-realtime
+        name: Build, test and cover (realtime)
+        id: cover-realtime
+        if: ${{ !cancelled() && steps.ccache-ready.outcome == 'success' }}
+        env:
+          PRESET: default-realtime
+        run: *run-coverage
+      - &upload-realtime
+        name: Upload coverage (realtime)
+        if: ${{ !cancelled() && steps.cover-realtime.outcome == 'success' }}
+        uses: codecov/codecov-action@v4
+        with:
+          files: cmake-build-default-realtime/coverage.info
+          disable_search: true
+          token: ${{ secrets.CODECOV_TOKEN }}
+      - &show-ccache-stats
+        name: Show ccache stats
+        if: ${{ !cancelled() && steps.ccache-ready.outcome == 'success' }}
+        run: ccache --show-stats
 
   build-coverage-clang:
     runs-on: ubuntu-latest
@@ -90,11 +114,11 @@ jobs:
     env:
       CC: clang-${{ matrix.tag }}
       CXX: clang++-${{ matrix.tag }}
+      LLVM_COV_VERSION: ${{ matrix.tag }}
     strategy:
       fail-fast: false
       matrix:
         tag: [15, 16, 17, 18, 19, 20]
-        config: [default-deferred, default-realtime]
     steps:
       - name: Install dependencies
         run: apt-get update && apt-get install --no-install-recommends -y ccache unzip curl git python3-venv llvm-${{ matrix.tag }}
@@ -106,25 +130,11 @@ jobs:
       - *setup-ccache
       - *restore-ccache
       - *reset-ccache-stats
-      - name: Configure
-        run: |
-          llvm_cov=$(command -v llvm-cov-${{ matrix.tag }})
-          cmake --preset ${{ matrix.config }} -DLLVM_COV="$llvm_cov"
-      - name: Build
-        run: cmake --build --preset ${{ matrix.config }}
-      - name: Test
-        run: ctest --preset ${{ matrix.config }}
-      - name: Generate coverage
-        run: cmake --build --preset ${{ matrix.config }} --target coverage
-      - name: Verify coverage report
-        run: test -s "cmake-build-${{ matrix.config }}/coverage.info"
+      - *cover-deferred
+      - *upload-deferred
+      - *cover-realtime
+      - *upload-realtime
       - *show-ccache-stats
-      - name: Upload results to Codecov
-        uses: codecov/codecov-action@v4
-        with:
-          files: cmake-build-${{ matrix.config }}/coverage.info
-          disable_search: true
-          token: ${{ secrets.CODECOV_TOKEN }}
 
   build-examples-gcc:
     runs-on: ubuntu-latest
@@ -133,7 +143,6 @@ jobs:
       fail-fast: false
       matrix:
         tag: [13, 14, 15]
-        config: [default-deferred, default-realtime]
     steps:
       - name: Install dependencies
         run: apt-get update && apt-get install --no-install-recommends -y ccache unzip curl git
@@ -144,10 +153,19 @@ jobs:
       - *setup-ccache
       - *restore-ccache
       - *reset-ccache-stats
-      - name: Build examples
-        run: |
-          cmake -DMULOG_BUILD_EXAMPLES=ON -DMULOG_ENABLE_TESTING=OFF --preset ${{ matrix.config }}
-          cmake --build --preset ${{ matrix.config }}
+      - &examples-deferred
+        name: Build examples (deferred)
+        env:
+          PRESET: default-deferred
+        run: &run-examples |
+          cmake -DMULOG_BUILD_EXAMPLES=ON -DMULOG_ENABLE_TESTING=OFF --preset "$PRESET"
+          cmake --build --preset "$PRESET"
+      - &examples-realtime
+        name: Build examples (realtime)
+        if: ${{ !cancelled() && steps.ccache-ready.outcome == 'success' }}
+        env:
+          PRESET: default-realtime
+        run: *run-examples
       - *show-ccache-stats
 
   build-examples-clang:
@@ -160,7 +178,6 @@ jobs:
       fail-fast: false
       matrix:
         tag: [19, 20]
-        config: [default-deferred, default-realtime]
     steps:
       - name: Install dependencies
         run: apt-get update && apt-get install --no-install-recommends -y ccache unzip curl git
@@ -171,8 +188,6 @@ jobs:
       - *setup-ccache
       - *restore-ccache
       - *reset-ccache-stats
-      - name: Build examples
-        run: |
-          cmake -DMULOG_BUILD_EXAMPLES=ON -DMULOG_ENABLE_TESTING=OFF --preset ${{ matrix.config }}
-          cmake --build --preset ${{ matrix.config }}
+      - *examples-deferred
+      - *examples-realtime
       - *show-ccache-stats
