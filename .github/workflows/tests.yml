@@ -21,7 +21,7 @@ jobs:
         config: [default-deferred, default-realtime]
     steps:
       - name: Install dependencies
-        run: apt-get update && apt-get install --no-install-recommends -y unzip curl git python3-venv
+        run: apt-get update && apt-get install --no-install-recommends -y ccache unzip curl git python3-venv
       - uses: actions/checkout@v7
         with:
           submodules: true
@@ -42,27 +42,28 @@ jobs:
           python3 -m venv "$venv"
           "$venv/bin/python" -m pip install --disable-pip-version-check gcovr==8.4
           echo "$venv/bin" >> "$GITHUB_PATH"
-      - name: Setup pilot ccache directory
-        if: matrix.tag == 12 && matrix.config == 'default-deferred'
+      - &setup-ccache
+        name: Configure ccache
+        id: ccache-config
         run: |
-          echo "CCACHE_DIR=$RUNNER_TEMP/ccache-gcc12-deferred" >> "$GITHUB_ENV"
+          compiler_version=$("${CC:-gcc}" --version)
+          compiler_hash=$(printf '%s\n' "$compiler_version" | sha256sum)
+          echo "compiler_id=${compiler_hash%% *}" >> "$GITHUB_OUTPUT"
+          echo "CCACHE_DIR=$RUNNER_TEMP/ccache" >> "$GITHUB_ENV"
           echo "CCACHE_MAXSIZE=500M" >> "$GITHUB_ENV"
-          echo "gcc_version=$(gcc -dumpfullversion)" >> "$GITHUB_OUTPUT"
-        id: gcc-version
-      - name: Restore pilot ccache
-        if: matrix.tag == 12 && matrix.config == 'default-deferred'
+          echo "CMAKE_C_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
+          echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
+      - &restore-ccache
+        name: Restore ccache
         uses: actions/cache@v6
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: ccache-${{ runner.os }}-${{ runner.arch }}-gcc-${{ matrix.tag }}-${{ matrix.config }}-${{ steps.gcc-version.outputs.gcc_version }}-v1-${{ github.sha }}
+          key: ccache-v2-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ matrix.tag }}-${{ matrix.config }}-${{ steps.ccache-config.outputs.compiler_id }}-${{ github.sha }}
           restore-keys: |
-            ccache-${{ runner.os }}-${{ runner.arch }}-gcc-${{ matrix.tag }}-${{ matrix.config }}-${{ steps.gcc-version.outputs.gcc_version }}-v1-
-      - name: Configure ccache pilot
-        if: matrix.tag == 12 && matrix.config == 'default-deferred'
-        run: |
-          apt-get install --no-install-recommends -y ccache
-          echo "CMAKE_C_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
-          echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
+            ccache-v2-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ matrix.tag }}-${{ matrix.config }}-${{ steps.ccache-config.outputs.compiler_id }}-
+      - &reset-ccache-stats
+        name: Reset ccache stats
+        run: ccache --zero-stats
       - name: Configure
         run: cmake --preset ${{ matrix.config }}
       - name: Build
@@ -73,8 +74,8 @@ jobs:
         run: cmake --build --preset ${{ matrix.config }} --target coverage
       - name: Verify coverage report
         run: test -s "cmake-build-${{ matrix.config }}/coverage.info"
-      - name: Show ccache stats
-        if: matrix.tag == 12 && matrix.config == 'default-deferred'
+      - &show-ccache-stats
+        name: Show ccache stats
         run: ccache --show-stats
       - name: Upload results to Codecov
         uses: codecov/codecov-action@v4
@@ -96,12 +97,15 @@ jobs:
         config: [default-deferred, default-realtime]
     steps:
       - name: Install dependencies
-        run: apt-get update && apt-get install --no-install-recommends -y unzip curl git python3-venv llvm-${{ matrix.tag }}
+        run: apt-get update && apt-get install --no-install-recommends -y ccache unzip curl git python3-venv llvm-${{ matrix.tag }}
       - uses: actions/checkout@v7
         with:
           submodules: true
       - *install-build-tools
       - *install-gcovr
+      - *setup-ccache
+      - *restore-ccache
+      - *reset-ccache-stats
       - name: Configure
         run: |
           llvm_cov=$(command -v llvm-cov-${{ matrix.tag }})
@@ -114,6 +118,7 @@ jobs:
         run: cmake --build --preset ${{ matrix.config }} --target coverage
       - name: Verify coverage report
         run: test -s "cmake-build-${{ matrix.config }}/coverage.info"
+      - *show-ccache-stats
       - name: Upload results to Codecov
         uses: codecov/codecov-action@v4
         with:
@@ -131,15 +136,19 @@ jobs:
         config: [default-deferred, default-realtime]
     steps:
       - name: Install dependencies
-        run: apt-get update && apt-get install --no-install-recommends -y unzip curl git
+        run: apt-get update && apt-get install --no-install-recommends -y ccache unzip curl git
       - uses: actions/checkout@v7
         with:
           submodules: true
       - *install-build-tools
+      - *setup-ccache
+      - *restore-ccache
+      - *reset-ccache-stats
       - name: Build examples
         run: |
           cmake -DMULOG_BUILD_EXAMPLES=ON -DMULOG_ENABLE_TESTING=OFF --preset ${{ matrix.config }}
           cmake --build --preset ${{ matrix.config }}
+      - *show-ccache-stats
 
   build-examples-clang:
     runs-on: ubuntu-latest
@@ -154,12 +163,16 @@ jobs:
         config: [default-deferred, default-realtime]
     steps:
       - name: Install dependencies
-        run: apt-get update && apt-get install --no-install-recommends -y unzip curl git
+        run: apt-get update && apt-get install --no-install-recommends -y ccache unzip curl git
       - uses: actions/checkout@v7
         with:
           submodules: true
       - *install-build-tools
+      - *setup-ccache
+      - *restore-ccache
+      - *reset-ccache-stats
       - name: Build examples
         run: |
           cmake -DMULOG_BUILD_EXAMPLES=ON -DMULOG_ENABLE_TESTING=OFF --preset ${{ matrix.config }}
           cmake --build --preset ${{ matrix.config }}
+      - *show-ccache-stats
