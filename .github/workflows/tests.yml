@@ -2,51 +2,80 @@ name: tests
 
 on:
   push:
-    branches: [ main ]
+    branches: [main]
     paths-ignore:
-      - '**/*.md'
+      - "**/*.md"
   pull_request:
-    types: [ opened, synchronize, reopened, edited ]
+    types: [opened, synchronize, reopened, edited]
   schedule:
-    - cron: '0 10 * * 1'
+    - cron: "0 10 * * 1"
 
 jobs:
-
   build-coverage-gcc:
     runs-on: ubuntu-latest
     container: gcc:${{ matrix.tag }}
     strategy:
       fail-fast: false
       matrix:
-        tag: [ 12, 13, 14, 15, 16 ]
-        config: [ default-deferred, default-realtime ]
-
+        tag: [12, 13, 14, 15, 16]
+        config: [default-deferred, default-realtime]
     steps:
       - name: Install dependencies
-        run: apt update && apt install unzip curl python3-pip git python3-venv -y
-      - uses: actions/checkout@v5
+        run: apt-get update && apt-get install --no-install-recommends -y unzip curl git python3-venv
+      - uses: actions/checkout@v7
         with:
           submodules: true
-      - name: Install CMake and Ninja
+      - &install-build-tools
+        name: Install CMake and Ninja
         run: |
-          curl https://github.com/Kitware/CMake/releases/download/v4.1.2/cmake-4.1.2-linux-x86_64.tar.gz -Lo cmake.tar.gz
-          curl https://github.com/ninja-build/ninja/releases/download/v1.13.1/ninja-linux.zip -Lo ninja.zip
-          mkdir -p $HOME/.local
-          tar -xzf cmake.tar.gz -C $HOME/.local --strip-components=1
-          unzip ninja.zip -d $HOME/.local/bin
-      - name: Install gcovr
+          tool_dir="$RUNNER_TEMP/toolchain"
+          mkdir -p "$tool_dir/bin"
+          curl -fsSL https://github.com/Kitware/CMake/releases/download/v4.5.1/cmake-4.5.1-linux-x86_64.tar.gz -o "$RUNNER_TEMP/cmake.tar.gz"
+          curl -fsSL https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-linux.zip -o "$RUNNER_TEMP/ninja.zip"
+          tar -xzf "$RUNNER_TEMP/cmake.tar.gz" -C "$tool_dir" --strip-components=1
+          unzip -o "$RUNNER_TEMP/ninja.zip" -d "$tool_dir/bin"
+          echo "$tool_dir/bin" >> "$GITHUB_PATH"
+      - &install-gcovr
+        name: Install gcovr
         run: |
-          python3 -m venv venv
-          . venv/bin/activate
-          pip install pipx
-          pipx install gcovr
-          pipx ensurepath
-          echo "PATH=$HOME/.local/bin:$PATH" >> $GITHUB_ENV
-      - name: Run tests with coverage options
+          venv="$RUNNER_TEMP/gcovr-venv"
+          python3 -m venv "$venv"
+          "$venv/bin/python" -m pip install --disable-pip-version-check gcovr==8.4
+          echo "$venv/bin" >> "$GITHUB_PATH"
+      - name: Setup pilot ccache directory
+        if: matrix.tag == 12 && matrix.config == 'default-deferred'
         run: |
-          cmake --preset ${{ matrix.config }}
-          ctest --build-and-test . cmake-build-${{ matrix.config }} --build-generator "Ninja" --test-command ctest -V
-          cmake --build --preset ${{ matrix.config }} --target coverage
+          echo "CCACHE_DIR=$RUNNER_TEMP/ccache-gcc12-deferred" >> "$GITHUB_ENV"
+          echo "CCACHE_MAXSIZE=500M" >> "$GITHUB_ENV"
+          echo "gcc_version=$(gcc -dumpfullversion)" >> "$GITHUB_OUTPUT"
+        id: gcc-version
+      - name: Restore pilot ccache
+        if: matrix.tag == 12 && matrix.config == 'default-deferred'
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-${{ runner.os }}-${{ runner.arch }}-gcc-${{ matrix.tag }}-${{ matrix.config }}-${{ steps.gcc-version.outputs.gcc_version }}-v1-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ runner.os }}-${{ runner.arch }}-gcc-${{ matrix.tag }}-${{ matrix.config }}-${{ steps.gcc-version.outputs.gcc_version }}-v1-
+      - name: Configure ccache pilot
+        if: matrix.tag == 12 && matrix.config == 'default-deferred'
+        run: |
+          apt-get install --no-install-recommends -y ccache
+          echo "CMAKE_C_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
+          echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
+      - name: Configure
+        run: cmake --preset ${{ matrix.config }}
+      - name: Build
+        run: cmake --build --preset ${{ matrix.config }}
+      - name: Test
+        run: ctest --preset ${{ matrix.config }}
+      - name: Generate coverage
+        run: cmake --build --preset ${{ matrix.config }} --target coverage
+      - name: Verify coverage report
+        run: test -s "cmake-build-${{ matrix.config }}/coverage.info"
+      - name: Show ccache stats
+        if: matrix.tag == 12 && matrix.config == 'default-deferred'
+        run: ccache --show-stats
       - name: Upload results to Codecov
         uses: codecov/codecov-action@v4
         with:
@@ -57,43 +86,34 @@ jobs:
   build-coverage-clang:
     runs-on: ubuntu-latest
     container: teeks99/clang-ubuntu:${{ matrix.tag }}
+    env:
+      CC: clang-${{ matrix.tag }}
+      CXX: clang++-${{ matrix.tag }}
     strategy:
       fail-fast: false
       matrix:
-        tag: [ 15, 16, 17, 18, 19, 20 ]
-        config: [ default-deferred, default-realtime ]
+        tag: [15, 16, 17, 18, 19, 20]
+        config: [default-deferred, default-realtime]
     steps:
       - name: Install dependencies
-        run: apt update && apt install unzip curl python3-pip git python3-venv -y
-      - uses: actions/checkout@v5
+        run: apt-get update && apt-get install --no-install-recommends -y unzip curl git python3-venv llvm-${{ matrix.tag }}
+      - uses: actions/checkout@v7
         with:
           submodules: true
-      - name: Install CMake and Ninja
+      - *install-build-tools
+      - *install-gcovr
+      - name: Configure
         run: |
-          curl https://github.com/Kitware/CMake/releases/download/v4.1.2/cmake-4.1.2-linux-x86_64.tar.gz -Lo cmake.tar.gz
-          curl https://github.com/ninja-build/ninja/releases/download/v1.13.1/ninja-linux.zip -Lo ninja.zip
-          mkdir -p $HOME/.local
-          tar -xzf cmake.tar.gz -C $HOME/.local --strip-components=1
-          unzip ninja.zip -d $HOME/.local/bin
-      - name: Install gcovr
-        run: |
-          python3 -m venv venv
-          . venv/bin/activate
-          pip install pipx
-          pipx install gcovr
-          echo "PATH=$HOME/.local/bin:$PATH" >> $GITHUB_ENV
-      - name: Install dependencies (Clang)
-        run: apt install llvm-${{ matrix.tag }} -y
-      - name: Set compiler environment (Clang)
-        run: |
-          echo "CC=clang" >> $GITHUB_ENV
-          echo "CXX=clang++" >> $GITHUB_ENV
-          echo "PATH=/usr/lib/llvm-${{ matrix.tag }}/bin:$PATH" >> $GITHUB_ENV
-      - name: Run tests with coverage options
-        run: |
-          cmake --preset ${{ matrix.config }}
-          ctest --build-and-test . cmake-build-${{ matrix.config }} --build-generator "Ninja" --test-command ctest -V
-          cmake --build --preset ${{ matrix.config }} --target coverage
+          llvm_cov=$(command -v llvm-cov-${{ matrix.tag }})
+          cmake --preset ${{ matrix.config }} -DLLVM_COV="$llvm_cov"
+      - name: Build
+        run: cmake --build --preset ${{ matrix.config }}
+      - name: Test
+        run: ctest --preset ${{ matrix.config }}
+      - name: Generate coverage
+        run: cmake --build --preset ${{ matrix.config }} --target coverage
+      - name: Verify coverage report
+        run: test -s "cmake-build-${{ matrix.config }}/coverage.info"
       - name: Upload results to Codecov
         uses: codecov/codecov-action@v4
         with:
@@ -107,36 +127,39 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        tag: [ 13, 14, 15 ]
-        config: [ default-deferred, default-realtime ]
+        tag: [13, 14, 15]
+        config: [default-deferred, default-realtime]
     steps:
-      - uses: actions/checkout@v5
+      - name: Install dependencies
+        run: apt-get update && apt-get install --no-install-recommends -y unzip curl git
+      - uses: actions/checkout@v7
         with:
           submodules: true
-      - name: Install dependencies
-        run: apt update && apt install cmake ninja-build -y
+      - *install-build-tools
       - name: Build examples
         run: |
-          cmake -DMULOG_BUILD_EXAMPLES=ON --preset ${{ matrix.config }}
+          cmake -DMULOG_BUILD_EXAMPLES=ON -DMULOG_ENABLE_TESTING=OFF --preset ${{ matrix.config }}
           cmake --build --preset ${{ matrix.config }}
 
   build-examples-clang:
     runs-on: ubuntu-latest
     container: teeks99/clang-ubuntu:${{ matrix.tag }}
+    env:
+      CC: clang-${{ matrix.tag }}
+      CXX: clang++-${{ matrix.tag }}
     strategy:
       fail-fast: false
       matrix:
-        tag: [ 19, 20 ]
-        config: [ default-deferred, default-realtime ]
+        tag: [19, 20]
+        config: [default-deferred, default-realtime]
     steps:
       - name: Install dependencies
-        run: apt update && apt install cmake ninja-build git -y
-      - uses: actions/checkout@v5
+        run: apt-get update && apt-get install --no-install-recommends -y unzip curl git
+      - uses: actions/checkout@v7
         with:
           submodules: true
+      - *install-build-tools
       - name: Build examples
         run: |
-          export CC=clang
-          export CXX=clang++
-          cmake -DMULOG_BUILD_EXAMPLES=ON --preset ${{ matrix.config }}
+          cmake -DMULOG_BUILD_EXAMPLES=ON -DMULOG_ENABLE_TESTING=OFF --preset ${{ matrix.config }}
           cmake --build --preset ${{ matrix.config }}
